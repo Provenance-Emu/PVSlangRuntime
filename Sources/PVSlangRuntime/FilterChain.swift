@@ -208,7 +208,9 @@ public final class FilterChain {
     /// Transfer for raw frames and source fallbacks into a float attachment.
     public var sourceHDROutput: HDROutput = .boosted
 
-    /// Transfer for ordinary RGBA8/BGRA8 artwork drawn into an HDR attachment.
+    /// HDR transfer for ordinary RGBA8/BGRA8 artwork drawn into a float attachment.
+    /// On 8-bit SDR targets, ordinary unorm artwork is gamma encoded, and sRGB
+    /// texture sampling and attachment writes are accounted for automatically.
     /// Set to nil for linear values stored in an unorm texture. Float textures and
     /// sRGB formats already sampled as linear light pass through directly.
     public var artworkHDROutput: HDROutput? = .linear
@@ -821,16 +823,33 @@ public final class FilterChain {
         set { finalBlitSampling = newValue ? .linear : .nearest }
     }
 
+    private enum SDRArtworkTransfer: UInt32 {
+        case unchanged, decodeSRGB, encodeSRGB
+
+        init(source: MTLPixelFormat, target: MTLPixelFormat) {
+            switch source {
+            case .rgba8Unorm, .bgra8Unorm:
+                self = target == .rgba8Unorm_srgb || target == .bgra8Unorm_srgb ? .decodeSRGB : .unchanged
+            case .rgba8Unorm_srgb, .bgra8Unorm_srgb, .rgba16Float, .rgba32Float:
+                self = target == .rgba8Unorm || target == .bgra8Unorm ? .encodeSRGB : .unchanged
+            default:
+                self = .unchanged
+            }
+        }
+    }
+
     private func renderTexture(
         _ texture: MTLTexture,
         renderCommandEncoder rce: MTLRenderCommandEncoder,
         hdrOutput: HDROutput? = nil,
         linear: Bool = false,
         crop: CGRect? = nil,
+        artworkTransfer: SDRArtworkTransfer = .unchanged,
         applyVideoGrade: Bool = true,
         viewport: MTLViewport? = nil
     ) {
         var blitUniforms = uniforms
+        blitUniforms.artworkTransfer = artworkTransfer.rawValue
         if let crop {
             let full = CGRect(x: 0, y: 0, width: texture.width, height: texture.height)
             if crop != full, crop.width >= 1, crop.height >= 1, full.contains(crop) {
@@ -884,7 +903,9 @@ public final class FilterChain {
                 }
                 let unormArtwork = background.pixelFormat == .bgra8Unorm || background.pixelFormat == .rgba8Unorm
                 let transfer = target.pixelFormat == .rgba16Float && unormArtwork ? artworkHDROutput : nil
-                renderTexture(background, renderCommandEncoder: rce, hdrOutput: transfer, applyVideoGrade: false,
+                renderTexture(background, renderCommandEncoder: rce, hdrOutput: transfer,
+                              artworkTransfer: SDRArtworkTransfer(source: background.pixelFormat, target: target.pixelFormat),
+                              applyVideoGrade: false,
                               viewport: MTLViewport(originX: 0, originY: 0, width: Double(target.width),
                                                     height: Double(target.height), znear: 0, zfar: 1))
             }
@@ -2048,6 +2069,7 @@ extension FilterChain {
         var brightness: simd_float1
         var gamma: simd_float1
         var hdrBoost: simd_float1
+        var artworkTransfer: UInt32 = 0
         var sampleRect = SIMD4<Float>(repeating: 0)
     }
 }

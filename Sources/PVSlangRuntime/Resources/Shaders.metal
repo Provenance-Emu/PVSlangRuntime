@@ -71,6 +71,7 @@ typedef struct
     float brightness;   // multiplicative output scale (1.0 = unchanged)
     float gamma;        // pow(color, 1.0/gamma) (1.0 = unchanged)
     float hdrBoost;     // EDR paper-white scale applied once at final blit
+    uint artworkTransfer; // 0 passthrough, 1 sRGB to linear, 2 linear to sRGB
     float4 sampleRect;   // texel origin and size for a cropped raw-source blit
 } Uniforms;
 
@@ -112,7 +113,14 @@ fragment float4 basic_fragment_proj_tex(ColorInOut in [[stage_in]],
                                         sampler samp                 [[ sampler(SamplerIndexDraw) ]])
 {
     half4 colorSample = tex.sample(samp, sampleCoordinate(in.texCoord.xy, uniforms, tex));
-    return float4(applyGrade(float3(colorSample.rgb), uniforms), float(colorSample.a));
+    float3 rgb = float3(colorSample.rgb);
+    if (uniforms.artworkTransfer == 1) {
+        rgb = select(pow((rgb + 0.055) / 1.055, 2.4), rgb / 12.92, rgb <= 0.04045);
+    } else if (uniforms.artworkTransfer == 2) {
+        rgb = max(rgb, 0.0);
+        rgb = select(1.055 * pow(rgb, 1.0 / 2.4) - 0.055, 12.92 * rgb, rgb <= 0.0031308);
+    }
+    return float4(applyGrade(rgb, uniforms), float(colorSample.a));
 }
 
 // HDR variant: converts sRGB gamma source to linear for EDR/HDR display.
