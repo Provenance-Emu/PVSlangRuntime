@@ -71,6 +71,7 @@ typedef struct
     float brightness;   // multiplicative output scale (1.0 = unchanged)
     float gamma;        // pow(color, 1.0/gamma) (1.0 = unchanged)
     float hdrBoost;     // EDR paper-white scale applied once at final blit
+    float4 sampleRect;   // texel origin and size for a cropped raw-source blit
 } Uniforms;
 
 // Shared final-blit grade: gamma then brightness. Applied in every final-blit
@@ -83,6 +84,16 @@ static inline float3 applyGrade(float3 color, constant Uniforms &uniforms)
 
 
 using namespace metal;
+
+static inline float2 sampleCoordinate(float2 uv, constant Uniforms &uniforms, texture2d<half> source)
+{
+    float4 rect = uniforms.sampleRect;
+    if (rect.z == 0) return uv;
+    // The sampler clamps to texture edges. A linear blit needs the same
+    // guarantee at the first and last texel centers of the visible window.
+    float2 texel = clamp(rect.xy + uv * rect.zw, rect.xy + 0.5, rect.xy + rect.zw - 0.5);
+    return texel / float2(source.get_width(), source.get_height());
+}
 
 #pragma mark - functions using projected coordinates
 
@@ -100,7 +111,7 @@ fragment float4 basic_fragment_proj_tex(ColorInOut in [[stage_in]],
                                         texture2d<half> tex          [[ texture(TextureIndexColor) ]],
                                         sampler samp                 [[ sampler(SamplerIndexDraw) ]])
 {
-    half4 colorSample = tex.sample(samp, in.texCoord.xy);
+    half4 colorSample = tex.sample(samp, sampleCoordinate(in.texCoord.xy, uniforms, tex));
     return float4(applyGrade(float3(colorSample.rgb), uniforms), float(colorSample.a));
 }
 
@@ -112,7 +123,7 @@ fragment float4 basic_fragment_proj_tex_hdr(ColorInOut in [[stage_in]],
                                             texture2d<half> tex          [[ texture(TextureIndexColor) ]],
                                             sampler samp                 [[ sampler(SamplerIndexDraw) ]])
 {
-    half4 sdr = tex.sample(samp, in.texCoord.xy);
+    half4 sdr = tex.sample(samp, sampleCoordinate(in.texCoord.xy, uniforms, tex));
     // sRGB gamma → linear (Dreamcast outputs sRGB)
     float3 linear = pow(max(float3(sdr.rgb), 0.0), 2.2);
     // EDR paper-white boost, now a tunable uniform (default 2.5 = 200/80 nits)
@@ -127,7 +138,7 @@ fragment float4 basic_fragment_proj_tex_hdr_linear(ColorInOut in [[stage_in]],
                                             texture2d<half> tex          [[ texture(TextureIndexColor) ]],
                                             sampler samp                 [[ sampler(SamplerIndexDraw) ]])
 {
-    half4 sdr = tex.sample(samp, in.texCoord.xy);
+    half4 sdr = tex.sample(samp, sampleCoordinate(in.texCoord.xy, uniforms, tex));
     float3 linear = pow(max(float3(sdr.rgb), 0.0), 2.2);
     return float4(applyGrade(linear, uniforms), float(sdr.a));
 }

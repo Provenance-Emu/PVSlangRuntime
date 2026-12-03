@@ -826,10 +826,17 @@ public final class FilterChain {
         renderCommandEncoder rce: MTLRenderCommandEncoder,
         hdrOutput: HDROutput? = nil,
         linear: Bool = false,
+        crop: CGRect? = nil,
         applyVideoGrade: Bool = true,
         viewport: MTLViewport? = nil
     ) {
         var blitUniforms = uniforms
+        if let crop {
+            let full = CGRect(x: 0, y: 0, width: texture.width, height: texture.height)
+            if crop != full, crop.width >= 1, crop.height >= 1, full.contains(crop) {
+                blitUniforms.sampleRect = SIMD4(Float(crop.minX), Float(crop.minY), Float(crop.width), Float(crop.height))
+            }
+        }
         if !applyVideoGrade {
             blitUniforms.gamma = 1
             blitUniforms.brightness = 1
@@ -1188,7 +1195,8 @@ public final class FilterChain {
         let needHDR = outputColorPixelFormat == .rgba16Float
         if !shaderFrameReady || !hasShader || passCount == 0 {
             guard let texture = fallbackTexture else { return false }
-            renderTexture(texture, renderCommandEncoder: rce, hdrOutput: needHDR ? sourceHDROutput : nil, linear: finalBlitLinear)
+            renderTexture(texture, renderCommandEncoder: rce, hdrOutput: needHDR ? sourceHDROutput : nil,
+                          linear: finalBlitLinear, crop: sourceRect)
         } else if let view = pass[lastPassIndex].renderTarget.view {
             renderTexture(view, renderCommandEncoder: rce, hdrOutput: needHDR ? shaderHDROutput : nil, linear: finalBlitLinear)
         } else {
@@ -2040,6 +2048,7 @@ extension FilterChain {
         var brightness: simd_float1
         var gamma: simd_float1
         var hdrBoost: simd_float1
+        var sampleRect = SIMD4<Float>(repeating: 0)
     }
 }
 
