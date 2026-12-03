@@ -61,4 +61,54 @@ struct HDRPresentationTests {
         chain.setHDRPaperWhiteScale(1.5)
         try checkPixels(brightness: 1, expectedBoost: 1.5)
     }
+    @Test("HDR cabinet artwork converts gamma once and preserves already-linear sources")
+    func backgroundTransfer() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let queue = try #require(device.makeCommandQueue())
+        let chain = try FilterChain(device: device)
+        chain.setOutputPixelFormat(.rgba16Float)
+        chain.drawableSize = CGSize(width: 4, height: 4)
+        chain.setSourceRect(CGRect(x: 0, y: 0, width: 4, height: 4), aspect: chain.drawableSize)
+        chain.outputRect = CGRect(x: 1, y: 1, width: 2, height: 2)
+
+        func texture(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) throws -> MTLTexture {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: 4, height: 4, mipmapped: false)
+            descriptor.storageMode = .shared
+            descriptor.usage = usage
+            return try #require(device.makeTexture(descriptor: descriptor))
+        }
+
+        let source = try texture(.bgra8Unorm, .shaderRead)
+        let target = try texture(.rgba16Float, .renderTarget)
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        let region = MTLRegionMake2D(0, 0, 4, 4)
+        for (format, transfer, expected): (MTLPixelFormat, FilterChain.HDROutput?, Float) in [
+            (.bgra8Unorm, .linear, pow(128 / Float(255), 2.2)),
+            (.bgra8Unorm, nil, 128 / Float(255)),
+            (.bgra8Unorm_srgb, .linear, 0.21586),
+            (.rgba16Float, .linear, 0.5)
+        ] {
+            let background = try texture(format, .shaderRead)
+            if format == .rgba16Float {
+                let components = [UInt16](repeating: Float16(0.5).bitPattern, count: 64)
+                components.withUnsafeBytes { background.replace(region: region, mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: 32) }
+            } else {
+                let components = [UInt8](repeating: 128, count: 64)
+                components.withUnsafeBytes { background.replace(region: region, mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: 16) }
+            }
+            chain.artworkHDROutput = transfer
+            let command = try #require(queue.makeCommandBuffer())
+            try #require(chain.render(sourceTexture: source, commandBuffer: command, renderPassDescriptor: pass, background: background))
+            command.commit()
+            command.waitUntilCompleted()
+            try #require(command.status == .completed)
+            var rgba = [UInt16](repeating: 0, count: 4)
+            target.getBytes(&rgba, bytesPerRow: 8, from: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0)
+            #expect(abs(Float(Float16(bitPattern: rgba[0])) - expected) < 0.003)
+        }
+    }
+
 }

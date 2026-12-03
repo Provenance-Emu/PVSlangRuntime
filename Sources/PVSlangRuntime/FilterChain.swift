@@ -208,6 +208,11 @@ public final class FilterChain {
     /// Transfer for raw frames and source fallbacks into a float attachment.
     public var sourceHDROutput: HDROutput = .boosted
 
+    /// Transfer for ordinary RGBA8/BGRA8 artwork drawn into an HDR attachment.
+    /// Set to nil for linear values stored in an unorm texture. Float textures and
+    /// sRGB formats already sampled as linear light pass through directly.
+    public var artworkHDROutput: HDROutput? = .linear
+
     /// Transfer for shader output into a float attachment when using a final blit.
     public var shaderHDROutput: HDROutput = .boosted {
         didSet { if shaderHDROutput != oldValue { renderTargetsNeedResize = true } }
@@ -863,7 +868,9 @@ public final class FilterChain {
                 } else {
                     rce.setVertexBytes(&vertex, length: vertexSizeBytes, index: BufferIndex.positions.rawValue)
                 }
-                renderTexture(background, renderCommandEncoder: rce,
+                let unormArtwork = background.pixelFormat == .bgra8Unorm || background.pixelFormat == .rgba8Unorm
+                let transfer = target.pixelFormat == .rgba16Float && unormArtwork ? artworkHDROutput : nil
+                renderTexture(background, renderCommandEncoder: rce, hdrOutput: transfer,
                               viewport: MTLViewport(originX: 0, originY: 0, width: Double(target.width),
                                                     height: Double(target.height), znear: 0, zfar: 1))
             }
