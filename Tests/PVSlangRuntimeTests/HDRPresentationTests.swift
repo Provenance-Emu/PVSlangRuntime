@@ -54,6 +54,10 @@ struct HDRPresentationTests {
 
         let preset = try DirectoryCompiledShaderContainer(directory: FilterChainTests.fixture("nearest"))
         try chain.setCompiledShader(preset)
+        try checkPixels(brightness: 1, expectedBoost: 2.5)
+        chain.setHDRPaperWhiteScale(1.75)
+        try checkPixels(brightness: 1, expectedBoost: 1.75)
+
         chain.finalBlitPolicy = .always
         chain.shaderHDROutput = .linear
         try checkPixels(brightness: 1, expectedBoost: 1)

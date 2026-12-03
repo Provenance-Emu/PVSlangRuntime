@@ -473,8 +473,7 @@ public final class FilterChain {
         case .whenPassRequiresBlit:
             return false
         case .automatic:
-            return uniforms.brightness != 1 || uniforms.gamma != 1 ||
-                (outputColorPixelFormat == .rgba16Float && shaderHDROutput == .linear)
+            return outputColorPixelFormat == .rgba16Float || uniforms.brightness != 1 || uniforms.gamma != 1
         }
     }
 
@@ -944,7 +943,8 @@ public final class FilterChain {
         }
         prepareNextFrame(sourceTexture: sourceTexture, commandBuffer: commandBuffer)
         guard shaderFrameReady else { return false }
-        updateBuffersForPasses()
+        let lastPassIsDirect = pass[lastPassIndex].renderTarget.view == nil
+        updateBuffersForPasses(lastPassIsDirect: lastPassIsDirect)
 
         // swap feedback render targets
         for i in 0 ..< passCount where pass[i].hasFeedback {
@@ -954,7 +954,6 @@ public final class FilterChain {
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].loadAction = .dontCare
         rpd.colorAttachments[0].storeAction = .store
-        let lastPassIsDirect = pass[lastPassIndex].renderTarget.view == nil
         let count = lastPassIsDirect ? passCount - 1 : passCount
         for i in 0 ..< count {
             rpd.colorAttachments[0].texture = pass[i].renderTarget.view
@@ -995,9 +994,9 @@ public final class FilterChain {
         return true
     }
 
-    private func updateBuffersForPasses() {
-        // An explicit final blit owns rotation. The automatic path retains the original shader MVP.
-        lastPassProjection = requiresFinalBlit ? uniformsNoRotate.projectionMatrix : uniforms.projectionMatrix
+    private func updateBuffersForPasses(lastPassIsDirect: Bool) {
+        // The pass that writes to the drawable applies presentation rotation.
+        lastPassProjection = lastPassIsDirect ? uniforms.projectionMatrix : uniformsNoRotate.projectionMatrix
         for i in 0 ..< passCount {
             pass[i].frameDirection = Int32(clamping: frameDirection)
             pass[i].frameCount = UInt32(truncatingIfNeeded: frameCount)
