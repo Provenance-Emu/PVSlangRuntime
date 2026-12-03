@@ -1,0 +1,19 @@
+name: XCFramework CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xcframework-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    uses: Provenance-Emu/.github/.github/workflows/check-xcframework.yml@bd805e8c4967d9bd5963281be39e2ac30bed2e8f
+    with:
+      modules: PVSlangRuntime
