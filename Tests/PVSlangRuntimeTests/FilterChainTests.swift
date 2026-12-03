@@ -75,6 +75,13 @@ struct FilterChainTests {
         }
     }
 
+    @Test("catalog validation preserves the existing malformed shader diagnostic")
+    func malformedShaderDiagnostic() {
+        let error = FilterChain.InitError.invalidShader as NSError
+        #expect(error.domain == "PVSlangRuntime.FilterChain.InitError")
+        #expect(error.code == 1)
+    }
+
     @Test("a malformed preset throws instead of trapping")
     func malformedThrows() {
         #expect(throws: (any Error).self) {

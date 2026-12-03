@@ -30,7 +30,7 @@ import os.log
 // swiftlint:disable type_body_length
 public final class FilterChain {
     private static let signpostLog = OSLog(subsystem: "org.provenance-emu.provenance", category: .pointsOfInterest)
-    enum InitError: Error {
+    enum InitError: CustomNSError {
         case invalidSamplerState
         /// A compiled shader/preset is malformed or exceeds fixed-capacity limits
         /// (too many passes, LUTs, or parameters). Thrown so callers can skip the
@@ -39,6 +39,19 @@ public final class FilterChain {
         case allocationFailed
         case invalidLUT(String)
         case invalidOutputFormat
+
+        // These diagnostics are recorded by the preset catalog validator.
+        static let errorDomain = "PVSlangRuntime.FilterChain.InitError"
+
+        var errorCode: Int {
+            switch self {
+            case .invalidSamplerState: 0
+            case .invalidShader: 1
+            case .allocationFailed: 2
+            case .invalidLUT: 3
+            case .invalidOutputFormat: 4
+            }
+        }
     }
 
     private let device: MTLDevice
