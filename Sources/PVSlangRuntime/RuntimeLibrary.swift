@@ -14,6 +14,7 @@ enum RuntimeLibrary {
     enum Source: String {
         /// Final-blit vertex/fragment functions used by `FilterChain`.
         case shaders = "Shaders"
+        case pictureComposite = "PictureComposite"
         /// Pixel-format conversion kernels used by `MTLPixelConverter`.
         case converters = "Converters"
     }

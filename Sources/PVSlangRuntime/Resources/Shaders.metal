@@ -71,6 +71,8 @@ typedef struct
     float brightness;   // multiplicative output scale (1.0 = unchanged)
     float gamma;        // pow(color, 1.0/gamma) (1.0 = unchanged)
     float hdrBoost;     // EDR paper-white scale applied once at final blit
+    uint artworkTransfer; // 0 passthrough, 1 sRGB to linear, 2 linear to sRGB
+    float4 sampleRect;   // texel origin and size for a cropped raw-source blit
 } Uniforms;
 
 // Shared final-blit grade: gamma then brightness. Applied in every final-blit
@@ -83,6 +85,16 @@ static inline float3 applyGrade(float3 color, constant Uniforms &uniforms)
 
 
 using namespace metal;
+
+static inline float2 sampleCoordinate(float2 uv, constant Uniforms &uniforms, texture2d<half> source)
+{
+    float4 rect = uniforms.sampleRect;
+    if (rect.z == 0) return uv;
+    // The sampler clamps to texture edges. A linear blit needs the same
+    // guarantee at the first and last texel centers of the visible window.
+    float2 texel = clamp(rect.xy + uv * rect.zw, rect.xy + 0.5, rect.xy + rect.zw - 0.5);
+    return texel / float2(source.get_width(), source.get_height());
+}
 
 #pragma mark - functions using projected coordinates
 
@@ -100,8 +112,15 @@ fragment float4 basic_fragment_proj_tex(ColorInOut in [[stage_in]],
                                         texture2d<half> tex          [[ texture(TextureIndexColor) ]],
                                         sampler samp                 [[ sampler(SamplerIndexDraw) ]])
 {
-    half4 colorSample = tex.sample(samp, in.texCoord.xy);
-    return float4(applyGrade(float3(colorSample.rgb), uniforms), float(colorSample.a));
+    half4 colorSample = tex.sample(samp, sampleCoordinate(in.texCoord.xy, uniforms, tex));
+    float3 rgb = float3(colorSample.rgb);
+    if (uniforms.artworkTransfer == 1) {
+        rgb = select(pow((rgb + 0.055) / 1.055, 2.4), rgb / 12.92, rgb <= 0.04045);
+    } else if (uniforms.artworkTransfer == 2) {
+        rgb = max(rgb, 0.0);
+        rgb = select(1.055 * pow(rgb, 1.0 / 2.4) - 0.055, 12.92 * rgb, rgb <= 0.0031308);
+    }
+    return float4(applyGrade(rgb, uniforms), float(colorSample.a));
 }
 
 // HDR variant: converts sRGB gamma source to linear for EDR/HDR display.
@@ -112,7 +131,7 @@ fragment float4 basic_fragment_proj_tex_hdr(ColorInOut in [[stage_in]],
                                             texture2d<half> tex          [[ texture(TextureIndexColor) ]],
                                             sampler samp                 [[ sampler(SamplerIndexDraw) ]])
 {
-    half4 sdr = tex.sample(samp, in.texCoord.xy);
+    half4 sdr = tex.sample(samp, sampleCoordinate(in.texCoord.xy, uniforms, tex));
     // sRGB gamma → linear (Dreamcast outputs sRGB)
     float3 linear = pow(max(float3(sdr.rgb), 0.0), 2.2);
     // EDR paper-white boost, now a tunable uniform (default 2.5 = 200/80 nits)
@@ -121,20 +140,13 @@ fragment float4 basic_fragment_proj_tex_hdr(ColorInOut in [[stage_in]],
     return float4(applyGrade(linear, uniforms), float(sdr.a));
 }
 
-// HDR blit for SHADER-CHAIN output on an rgba16Float (EDR) drawable: sRGB→linear
-// then the SINGLE end-of-chain EDR boost. The per-pass intermediates are now
-// allocated as rgba16Float when HDR is on (see FilterChain.resizeRenderTargets /
-// pass.format), so values >1.0 survive the chain and the boost is applied exactly
-// ONCE here — never per-pass. This is what was missing: previously the boost was
-// disabled entirely to avoid the per-pass double-boost blow-out, which left the
-// shader output un-boosted (HDR did nothing with shaders on).
+// HDR blit at reference white for shader output that should not receive paper-white gain.
 fragment float4 basic_fragment_proj_tex_hdr_linear(ColorInOut in [[stage_in]],
                                             constant Uniforms & uniforms [[ buffer(BufferIndexUniforms) ]],
                                             texture2d<half> tex          [[ texture(TextureIndexColor) ]],
                                             sampler samp                 [[ sampler(SamplerIndexDraw) ]])
 {
-    half4 sdr = tex.sample(samp, in.texCoord.xy);
+    half4 sdr = tex.sample(samp, sampleCoordinate(in.texCoord.xy, uniforms, tex));
     float3 linear = pow(max(float3(sdr.rgb), 0.0), 2.2);
-    linear *= uniforms.hdrBoost;
     return float4(applyGrade(linear, uniforms), float(sdr.a));
 }

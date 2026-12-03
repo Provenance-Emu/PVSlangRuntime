@@ -30,12 +30,28 @@ import os.log
 // swiftlint:disable type_body_length
 public final class FilterChain {
     private static let signpostLog = OSLog(subsystem: "org.provenance-emu.provenance", category: .pointsOfInterest)
-    enum InitError: Error {
+    enum InitError: CustomNSError {
         case invalidSamplerState
         /// A compiled shader/preset is malformed or exceeds fixed-capacity limits
         /// (too many passes, LUTs, or parameters). Thrown so callers can skip the
         /// filter gracefully instead of trapping on an out-of-bounds access.
         case invalidShader
+        case allocationFailed
+        case invalidLUT(String)
+        case invalidOutputFormat
+
+        // These diagnostics are recorded by the preset catalog validator.
+        static let errorDomain = "PVSlangRuntime.FilterChain.InitError"
+
+        var errorCode: Int {
+            switch self {
+            case .invalidSamplerState: 0
+            case .invalidShader: 1
+            case .allocationFailed: 2
+            case .invalidLUT: 3
+            case .invalidOutputFormat: 4
+            }
+        }
     }
 
     private let device: MTLDevice
@@ -146,8 +162,11 @@ public final class FilterChain {
     /// Expected texture bindings (binding index, semantic name) per pass, built at load time for diagnostics
     private var expectedTextureBindingsPerPass: [[(Int, String)]] = []
 
+    private var shaderFrameReady = false
+    private var fallbackTexture: MTLTexture?
     private var renderTargetsNeedResize = true
     private var historyNeedsInit = false
+    private var historyPixelFormat: MTLPixelFormat = .invalid
 
     public private(set) var sourceRect = CGRect.zero
 
@@ -157,12 +176,56 @@ public final class FilterChain {
 
     public var frameDirection: Int = 1
 
-    // render target layer state
-    private var pipelineState: MTLRenderPipelineState
-    private var hdrPipelineState: MTLRenderPipelineState?
-    /// HDR blit variant for shader-chain output: sRGB→linear with NO EDR boost.
-    private var hdrLinearPipelineState: MTLRenderPipelineState?
-    private var outputColorPixelFormat: MTLPixelFormat = .bgra8Unorm
+    fileprivate struct OutputPipelines: Sendable {
+        let standard: MTLRenderPipelineState
+        let hdrBoosted: MTLRenderPipelineState?
+        let hdrLinear: MTLRenderPipelineState?
+
+        init(device: MTLDevice, library: MTLLibrary, pixelFormat: MTLPixelFormat) throws {
+            standard = try FilterChain.makePipelineState(device, library, colorPixelFormat: pixelFormat)
+            if pixelFormat == .rgba16Float {
+                hdrBoosted = try FilterChain.makeHDRPipelineState(device, library, colorPixelFormat: pixelFormat)
+                hdrLinear = try FilterChain.makeHDRPipelineState(
+                    device, library, colorPixelFormat: pixelFormat, fragment: "basic_fragment_proj_tex_hdr_linear"
+                )
+            } else {
+                hdrBoosted = nil
+                hdrLinear = nil
+            }
+        }
+    }
+
+    private var outputPipelines: OutputPipelines
+    private var outputColorPixelFormat: MTLPixelFormat
+    private var lastPassProjection = simd_float4x4()
+    private let maxTextureDimension2D: Int
+
+    /// Controls how the last preset pass is presented.
+    public var finalBlitPolicy: FinalBlitPolicy = .automatic {
+        didSet { if finalBlitPolicy != oldValue { renderTargetsNeedResize = true } }
+    }
+
+    /// Transfer for raw frames and source fallbacks into a float attachment.
+    public var sourceHDROutput: HDROutput = .boosted
+
+    /// HDR transfer for ordinary RGBA8/BGRA8 artwork drawn into a float attachment.
+    /// On 8-bit SDR targets, ordinary unorm artwork is gamma encoded, and sRGB
+    /// texture sampling and attachment writes are accounted for automatically.
+    /// Set to nil for linear values stored in an unorm texture. Float textures and
+    /// sRGB formats already sampled as linear light pass through directly.
+    public var artworkHDROutput: HDROutput? = .linear
+
+    /// Transfer for shader output into a float attachment when using a final blit.
+    public var shaderHDROutput: HDROutput = .boosted {
+        didSet { if shaderHDROutput != oldValue { renderTargetsNeedResize = true } }
+    }
+
+    /// Diagnostics and compatibility controls supplied by the host.
+    public var diagnostics = Diagnostics() {
+        didSet {
+            if diagnostics.forceOffscreenLastPass != oldValue.forceOffscreenLastPass { renderTargetsNeedResize = true }
+        }
+    }
 
     private var _rotation: Float = 0
 
@@ -182,8 +245,8 @@ public final class FilterChain {
     }
 
     /// Used as a fallback image when a look-up texture cannot be loaded.
-    private lazy var checkers: MTLTexture = {
-        // swiftlint:disable identifier_name force_try
+    private lazy var checkers: MTLTexture? = {
+        // swiftlint:disable identifier_name
         let T0 = UInt32(0xFF00_0000)
         let T1 = UInt32(0xFFFF_FFFF)
         var checkerboard = [
@@ -216,11 +279,12 @@ public final class FilterChain {
             return tex
         }
 
-        // Fallback: a bare 1x1 texture straight from a descriptor, with no
-        // CoreGraphics / MetalKit-loader dependency. This only returns nil if
-        // Metal itself is unavailable — at which point nothing can render — so
-        // the single remaining force-unwrap is not a realistic crash.
+        // Keep rendering with a known pixel if the loader fails but Metal can still allocate.
         logFilterFailureOnce("checkers fallback: CGImage/loader path failed; using 1x1 placeholder")
+        return Self.makeFallbackTexture(device: device)
+    }()
+
+    static func makeFallbackTexture(device: MTLDevice) -> MTLTexture? {
         let td = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm,
             width: 1,
@@ -228,8 +292,16 @@ public final class FilterChain {
             mipmapped: false
         )
         td.usage = [.shaderRead]
-        return device.makeTexture(descriptor: td)!
-    }()
+        #if os(macOS) || targetEnvironment(macCatalyst)
+            td.storageMode = device.hasUnifiedMemory ? .shared : .managed
+        #else
+            td.storageMode = .shared
+        #endif
+        guard let texture = device.makeTexture(descriptor: td) else { return nil }
+        var pixel: UInt32 = 0xFFFF_FFFF
+        texture.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &pixel, bytesPerRow: 4)
+        return texture
+    }
 
     #if os(macOS)
         /// device behaviour
@@ -241,30 +313,45 @@ public final class FilterChain {
     private var parametersCount = 0
     private var parametersMap = [String: Int]()
 
-    public init(device: MTLDevice) throws {
-        self.didLogOnce = false
-        self.device = device
-        #if os(macOS)
-            if #available(macOS 10.15, iOS 11, *) {
-                deviceHasUnifiedMemory = device.hasUnifiedMemory
-            } else {
-                deviceHasUnifiedMemory = false
-            }
-        #endif
+    /// Immutable Metal resources that may be prepared off the render thread and reused.
+    public struct InitialResources: Sendable {
+        public let device: MTLDevice
+        public let pixelFormat: MTLPixelFormat
+        fileprivate let library: MTLLibrary
+        fileprivate let outputPipelines: OutputPipelines
+        fileprivate let samplers: SamplerFilterArray<MTLSamplerState>
+    }
 
-        library = try RuntimeLibrary.library(for: device, source: .shaders)
+    /// Warms the runtime's blit pipelines and samplers for an attachment format.
+    public static func prepare(device: MTLDevice, pixelFormat: MTLPixelFormat) throws -> InitialResources {
+        guard pixelFormat != .invalid else { throw InitError.invalidOutputFormat }
+        let library = try RuntimeLibrary.library(for: device, source: .shaders)
+        return try InitialResources(
+            device: device,
+            pixelFormat: pixelFormat,
+            library: library,
+            outputPipelines: OutputPipelines(device: device, library: library, pixelFormat: pixelFormat),
+            samplers: makeSamplers(device)
+        )
+    }
+
+    /// Creates a chain with the default BGRA8 output.
+    public convenience init(device: MTLDevice) throws {
+        try self.init(resources: Self.prepare(device: device, pixelFormat: .bgra8Unorm))
+    }
+
+    /// Creates an independent chain using already prepared Metal resources.
+    public init(resources: InitialResources) {
+        device = resources.device
+        maxTextureDimension2D = Self.textureLimit(for: resources.device)
+        #if os(macOS)
+            deviceHasUnifiedMemory = device.hasUnifiedMemory
+        #endif
+        library = resources.library
         loader = .init(device: device)
-        pipelineState = try Self.makePipelineState(device, library, colorPixelFormat: outputColorPixelFormat)
-        if outputColorPixelFormat == .rgba16Float {
-            hdrPipelineState = try Self.makeHDRPipelineState(device, library, colorPixelFormat: outputColorPixelFormat)
-            hdrLinearPipelineState = try Self.makeHDRPipelineState(
-                device,
-                library,
-                colorPixelFormat: outputColorPixelFormat,
-                fragment: "basic_fragment_proj_tex_hdr_linear"
-            )
-        }
-        samplers = try Self.makeSamplers(device)
+        outputColorPixelFormat = resources.pixelFormat
+        outputPipelines = resources.outputPipelines
+        samplers = resources.samplers
         vertexSizeBytes = MemoryLayout<Vertex>.stride * vertex.count
 
         rotation = 0
@@ -348,48 +435,56 @@ public final class FilterChain {
         return try device.makeRenderPipelineState(descriptor: psd)
     }
 
-    /// Allow caller to update the output pixel format to match the current CAMetalDrawable.
-    public func setOutputPixelFormat(_ pixelFormat: MTLPixelFormat) {
-        guard pixelFormat != outputColorPixelFormat else { return }
-        outputColorPixelFormat = pixelFormat
+    /// Changes the attachment format after its blit pipelines compile successfully.
+    /// An already loaded preset retains the pass formats selected when it was compiled.
+    @discardableResult
+    public func setOutputPixelFormat(_ pixelFormat: MTLPixelFormat) -> Bool {
+        guard pixelFormat != outputColorPixelFormat else { return true }
+        guard pixelFormat != .invalid else { return false }
         do {
-            pipelineState = try Self.makePipelineState(device, library, colorPixelFormat: outputColorPixelFormat)
-            if pixelFormat == .rgba16Float {
-                hdrPipelineState = try Self.makeHDRPipelineState(
-                    device,
-                    library,
-                    colorPixelFormat: outputColorPixelFormat
-                )
-                hdrLinearPipelineState = try Self.makeHDRPipelineState(
-                    device,
-                    library,
-                    colorPixelFormat: outputColorPixelFormat,
-                    fragment: "basic_fragment_proj_tex_hdr_linear"
-                )
-            } else {
-                hdrPipelineState = nil
-                hdrLinearPipelineState = nil
-            }
+            let pipelines = try OutputPipelines(device: device, library: library, pixelFormat: pixelFormat)
+            outputPipelines = pipelines
+            outputColorPixelFormat = pixelFormat
+            renderTargetsNeedResize = true
+            return true
         } catch {
-            // Fail fast, fail loud per user rules
-            fatalError("Failed to recreate pipeline state for pixelFormat=\(pixelFormat): \(error)")
+            logFilterFailureOnce("Unable to prepare shader output for pixel format \(pixelFormat): \(error)")
+            return false
         }
-        // Changing output format can enable direct-to-drawable on last pass if formats now match
-        renderTargetsNeedResize = true
     }
 
-    /// Set the user video grade (brightness/gamma) applied in the final-blit
-    /// fragments (`applyGrade` in Shaders.metal) on every path — SDR, HDR, shader
-    /// on/off — since the final blit always runs. Defaults are 1.0 (no-op). Clamped
-    /// so an extreme value (especially with the HDR EDR boost) can't blow out or
-    /// crush to black.
+    /// Brightness and gamma for the final blit. Under the automatic policy, a non-neutral grade enables the blit.
+    public var videoGrade: VideoGrade {
+        get { VideoGrade(brightness: uniforms.brightness, gamma: uniforms.gamma) }
+        set {
+            let previouslyRequired = requiresFinalBlit
+            uniforms.brightness = newValue.brightness
+            uniforms.gamma = newValue.gamma
+            if previouslyRequired != requiresFinalBlit { renderTargetsNeedResize = true }
+        }
+    }
+
+    /// Sets the brightness multiplier and gamma used by the final blit.
     public func setVideoGrade(brightness: Float, gamma: Float) {
-        let b = min(max(brightness, 0.25), 2.0)
-        let g = min(max(gamma, 0.5), 3.0)
-        uniforms.brightness = b
-        uniforms.gamma = g
-        uniformsNoRotate.brightness = b
-        uniformsNoRotate.gamma = g
+        videoGrade = VideoGrade(brightness: brightness, gamma: gamma)
+    }
+
+    /// Sets the EDR paper-white multiplier used by boosted HDR.
+    public func setHDRPaperWhiteScale(_ scale: Float) {
+        guard scale.isFinite, scale > 0 else { return }
+        uniforms.hdrBoost = scale
+    }
+
+    private var requiresFinalBlit: Bool {
+        if diagnostics.forceOffscreenLastPass { return true }
+        switch finalBlitPolicy {
+        case .always:
+            return true
+        case .whenPassRequiresBlit:
+            return false
+        case .automatic:
+            return outputColorPixelFormat == .rgba16Float || uniforms.brightness != 1 || uniforms.gamma != 1
+        }
     }
 
     private static func makeSamplers(_ device: MTLDevice) throws -> SamplerFilterArray<MTLSamplerState> {
@@ -482,11 +577,11 @@ public final class FilterChain {
         }
     }
 
-    private func updateHistory() {
-        guard historyCount > 0 else { return }
+    private func updateHistory() -> Bool {
+        guard historyCount > 0 else { return true }
 
         if historyNeedsInit {
-            initHistory()
+            return initHistory()
         } else {
             // shift history and move last texture into first position
             let tmp = historyTextures[historyCount]
@@ -495,6 +590,7 @@ public final class FilterChain {
             }
             historyTextures[0] = tmp
         }
+        return true
     }
 
     /**
@@ -539,8 +635,13 @@ public final class FilterChain {
         }
     }
 
+    /// An explicit drawable-pixel aperture overrides the default aspect fit and offset.
+    public var outputRect: CGRect? {
+        didSet { if outputRect != oldValue { resize() } }
+    }
+
     private func resize() {
-        let bounds = Self.fitAspectRectIntoRect(aspectSize: aspectSize, size: drawableSize)
+        let bounds = outputRect?.integral ?? Self.fitAspectRectIntoRect(aspectSize: aspectSize, size: drawableSize)
             .offsetBy(dx: outputOffset.x, dy: outputOffset.y)
         if outputBounds == bounds {
             return
@@ -569,6 +670,10 @@ public final class FilterChain {
             return
         }
 
+        if sourceRect != rect {
+            renderTargetsNeedResize = true
+            historyNeedsInit = historyCount > 0
+        }
         sourceRect = rect
         aspectSize = aspect
         resize()
@@ -583,111 +688,108 @@ public final class FilterChain {
     /// A list of textures to be cleared before rendering begins.
     var _clearTextures = [MTLTexture]()
 
-    private func clearTexturesWithCommandBuffer(_ commandBuffer: MTLCommandBuffer) {
-        guard !_clearTextures.isEmpty else { return }
+    private func clearTexturesWithCommandBuffer(_ commandBuffer: MTLCommandBuffer) -> Bool {
+        guard !_clearTextures.isEmpty else { return true }
 
-        defer { _clearTextures.removeAll(keepingCapacity: true) }
-
-        guard #available(macOS 10.15, *) else { return }
-
-        // Find the size of the largest texture, in order to allocate a buffer with at least enough space for all
-        // textures.
+        var layouts: [(bytesPerRow: Int, bytesPerImage: Int)] = []
         var sizeMax = 0
-        for t in _clearTextures {
-            let bytesPerPixel = t.pixelFormat.bytesPerPixel
-            precondition(bytesPerPixel > 0, "Unable to determine bytes per pixel for pixel format \(t.pixelFormat)")
-
-            let bytesPerRow = t.width * bytesPerPixel
-            let bytesPerImage = t.height * bytesPerRow
-            if bytesPerImage > sizeMax {
-                sizeMax = bytesPerImage
-            }
+        for texture in _clearTextures {
+            guard let layout = Self.clearTextureLayout(
+                width: texture.width, height: texture.height, bytesPerPixel: texture.pixelFormat.bytesPerPixel,
+                maxBufferLength: device.maxBufferLength
+            ) else { return false }
+            layouts.append(layout)
+            sizeMax = max(sizeMax, layout.bytesPerImage)
         }
 
-        // Allocate a buffer over the entire heap and fill it with zeros
-        if let bce = commandBuffer.makeBlitCommandEncoder(),
-           let buf = device.makeBuffer(length: sizeMax, options: [.storageModePrivate])
-        {
-            bce.fill(buffer: buf, range: 0 ..< sizeMax, value: 0)
+        // An allocation failure must leave the command buffer available for the fallback blit.
+        guard let buffer = device.makeBuffer(length: sizeMax, options: .storageModePrivate),
+              let encoder = commandBuffer.makeBlitCommandEncoder() else { return false }
+        defer { encoder.endEncoding() }
+        encoder.fill(buffer: buffer, range: 0 ..< sizeMax, value: 0)
 
-            // Use the cleared buffer to clear the destination texture.
-            for t in _clearTextures {
-                let bytesPerPixel = t.pixelFormat.bytesPerPixel
-                let bytesPerRow = t.width * bytesPerPixel
-                let bytesPerImage = t.height * bytesPerRow
-                let sourceSize = MTLSize(width: t.width, height: t.height, depth: 1)
-                bce.copy(
-                    from: buf,
-                    sourceOffset: 0,
-                    sourceBytesPerRow: bytesPerRow,
-                    sourceBytesPerImage: bytesPerImage,
-                    sourceSize: sourceSize,
-                    to: t,
-                    destinationSlice: 0,
-                    destinationLevel: 0,
-                    destinationOrigin: .init()
-                )
-            }
-            bce.endEncoding()
+        for (texture, layout) in zip(_clearTextures, layouts) {
+            encoder.copy(
+                from: buffer,
+                sourceOffset: 0,
+                sourceBytesPerRow: layout.bytesPerRow,
+                sourceBytesPerImage: layout.bytesPerImage,
+                sourceSize: MTLSize(width: texture.width, height: texture.height, depth: 1),
+                to: texture,
+                destinationSlice: 0,
+                destinationLevel: 0,
+                destinationOrigin: .init()
+            )
         }
+        _clearTextures.removeAll(keepingCapacity: true)
+        return true
     }
 
-    private func fetchNextHistoryTexture() -> MTLTexture? {
-        precondition(historyCount > 0, "Current shader does not require history")
-
-        // either no history, or we moved a texture of a different size in the front slot
-        if historyTextures[0].size.x != Float(sourceRect.width) || historyTextures[0].size
-            .y != Float(sourceRect.height)
-        {
-            let td = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .bgra8Unorm,
-                width: Int(sourceRect.width),
-                height: Int(sourceRect.height),
-                mipmapped: false
-            )
-            td.storageMode = .private
-            td.usage = [.shaderRead, .shaderWrite]
-            initTexture(&historyTextures[0], withDescriptor: td)
+    private func invalidateShaderFrame() {
+        shaderFrameReady = false
+        // Discard partial allocation and temporal state before the next attempt.
+        _clearTextures.removeAll(keepingCapacity: true)
+        for i in 0 ..< passCount {
+            pass[i].renderTarget = .init()
+            pass[i].feedbackTarget = .init()
         }
-
-        return historyTextures[0].view
+        if historyCount > 0 {
+            for i in 0 ... historyCount { historyTextures[i] = .init() }
+            historyNeedsInit = true
+        }
+        renderTargetsNeedResize = true
     }
 
     private func prepareNextFrame(sourceTexture: MTLTexture, commandBuffer: MTLCommandBuffer) {
-        frameCount += 1
-
-        resizeRenderTargets()
-        updateHistory()
-        clearTexturesWithCommandBuffer(commandBuffer)
+        shaderFrameReady = false
+        fallbackTexture = sourceTexture
+        defer { if !shaderFrameReady { invalidateShaderFrame() } }
+        if historyCount > 0, historyPixelFormat != sourceTexture.pixelFormat {
+            historyPixelFormat = sourceTexture.pixelFormat
+            historyNeedsInit = true
+            renderTargetsNeedResize = true
+        }
+        // Validate before converting to Int or submitting any allocation/copy to Metal.
+        guard Self.textureDimensions(sourceRect.size, limit: maxTextureDimension2D) != nil,
+              sourceRect.origin.x.isFinite, sourceRect.origin.y.isFinite,
+              sourceRect.origin.x >= 0, sourceRect.origin.y >= 0,
+              sourceRect.maxX <= CGFloat(sourceTexture.width),
+              sourceRect.maxY <= CGFloat(sourceTexture.height),
+              hasValidViewport, resizeRenderTargets(), updateHistory() else { return }
+        guard clearTexturesWithCommandBuffer(commandBuffer) else { return }
 
         if historyCount == 0 {
             // No need to copy, set the sourceTexture to Original / OriginalHistory0 semantic
             initTexture(&historyTextures[0], withTexture: sourceTexture)
-        } else if let texture = fetchNextHistoryTexture() {
+        } else {
+            guard let texture = historyTextures[0].view else { return }
+
             let orig = MTLOrigin(x: Int(sourceRect.origin.x), y: Int(sourceRect.origin.y), z: 0)
             let size = MTLSize(width: Int(sourceRect.width), height: Int(sourceRect.height), depth: 1)
             let zero = MTLOrigin()
 
-            if let bce = commandBuffer.makeBlitCommandEncoder() {
-                bce.copy(
-                    from: sourceTexture,
-                    sourceSlice: 0,
-                    sourceLevel: 0,
-                    sourceOrigin: orig,
-                    sourceSize: size,
-                    to: texture,
-                    destinationSlice: 0,
-                    destinationLevel: 0,
-                    destinationOrigin: zero
-                )
-                bce.endEncoding()
-            }
+            guard let bce = commandBuffer.makeBlitCommandEncoder() else { return }
+            bce.copy(
+                from: sourceTexture,
+                sourceSlice: 0,
+                sourceLevel: 0,
+                sourceOrigin: orig,
+                sourceSize: size,
+                to: texture,
+                destinationSlice: 0,
+                destinationLevel: 0,
+                destinationOrigin: zero
+            )
+            bce.endEncoding()
         }
+        frameCount &+= 1
+        shaderFrameReady = true
     }
 
-    private func initTexture(_ t: inout Texture, withDescriptor td: MTLTextureDescriptor) {
-        t.view = device.makeTexture(descriptor: td)
-        t.size = .init(width: td.width, height: td.height)
+    private func initTexture(_ t: inout Texture, withDescriptor td: MTLTextureDescriptor) -> Bool {
+        guard let texture = device.makeTexture(descriptor: td) else { return false }
+        initTexture(&t, withTexture: texture)
+        return true
     }
 
     private func initTexture(_ t: inout Texture, withTexture tex: MTLTexture) {
@@ -695,83 +797,129 @@ public final class FilterChain {
         t.size = .init(width: tex.width, height: tex.height)
     }
 
-    private func initHistory() {
+    private func initHistory() -> Bool {
+        guard historyPixelFormat.bytesPerPixel > 0 else { return false }
         let td = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm,
+            pixelFormat: historyPixelFormat,
             width: Int(sourceRect.width),
             height: Int(sourceRect.height),
             mipmapped: false
         )
         td.storageMode = .private
-        td.usage = [.shaderRead, .shaderWrite]
+        td.usage = [.shaderRead]
 
         for i in 0 ... historyCount {
-            initTexture(&historyTextures[i], withDescriptor: td)
-            if let view = historyTextures[i].view {
-                _clearTextures.append(view)
-            }
+            guard initTexture(&historyTextures[i], withDescriptor: td),
+                  let view = historyTextures[i].view else { return false }
+            _clearTextures.append(view)
         }
         historyNeedsInit = false
+        return true
     }
 
-    /// Smooth (`true`) or nearest (`false`) upscaling where the app, not the
-    /// preset, picks the sampler: i.e. Sharp Pixels turned OFF. `false` = nearest,
-    /// the historical behaviour and still the default. It decides:
-    /// - the plain final blit when NO shader is active (the pass-through that
-    ///   stretches the game texture to the drawable);
-    /// - every shader pass whose preset leaves `filter_linearN` unset, the same
-    ///   role RetroArch gives its `video_smooth` setting. A preset that sets
-    ///   `filter_linearN` explicitly keeps its choice;
-    /// - the final blit after a preset whose last pass renders smaller than the
-    ///   output (a scaled last pass). When the last pass is output-sized that
-    ///   blit is 1:1 and the sampler makes no difference.
-    /// Set per frame by `DOLShaderPostProcessor.renderSource`.
-    public var finalBlitLinear = false {
+    /// Sampling for the final blit and shader passes that leave filtering unspecified.
+    public var finalBlitSampling: Sampling = .nearest {
         didSet {
-            guard finalBlitLinear != oldValue else { return }
-            setDefaultFilteringLinear(finalBlitLinear)
+            guard finalBlitSampling != oldValue else { return }
+            setDefaultFilteringLinear(finalBlitSampling == .linear)
+        }
+    }
+
+    /// Compatibility spelling for hosts using a Boolean sharp-pixel preference.
+    public var finalBlitLinear: Bool {
+        get { finalBlitSampling == .linear }
+        set { finalBlitSampling = newValue ? .linear : .nearest }
+    }
+
+    private enum SDRArtworkTransfer: UInt32 {
+        case unchanged, decodeSRGB, encodeSRGB
+
+        init(source: MTLPixelFormat, target: MTLPixelFormat) {
+            switch source {
+            case .rgba8Unorm, .bgra8Unorm:
+                self = target == .rgba8Unorm_srgb || target == .bgra8Unorm_srgb ? .decodeSRGB : .unchanged
+            case .rgba8Unorm_srgb, .bgra8Unorm_srgb, .rgba16Float, .rgba32Float:
+                self = target == .rgba8Unorm || target == .bgra8Unorm ? .encodeSRGB : .unchanged
+            default:
+                self = .unchanged
+            }
         }
     }
 
     private func renderTexture(
         _ texture: MTLTexture,
         renderCommandEncoder rce: MTLRenderCommandEncoder,
-        useHDR: Bool = false,
-        hdrBoost: Bool = true,
-        linear: Bool = false
+        hdrOutput: HDROutput? = nil,
+        linear: Bool = false,
+        crop: CGRect? = nil,
+        artworkTransfer: SDRArtworkTransfer = .unchanged,
+        applyVideoGrade: Bool = true,
+        viewport: MTLViewport? = nil
     ) {
-        rce.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: BufferIndex.uniforms.rawValue)
+        var blitUniforms = uniforms
+        blitUniforms.artworkTransfer = artworkTransfer.rawValue
+        if let crop {
+            let full = CGRect(x: 0, y: 0, width: texture.width, height: texture.height)
+            if crop != full, crop.width >= 1, crop.height >= 1, full.contains(crop) {
+                blitUniforms.sampleRect = SIMD4(Float(crop.minX), Float(crop.minY), Float(crop.width), Float(crop.height))
+            }
+        }
+        if !applyVideoGrade {
+            blitUniforms.gamma = 1
+            blitUniforms.brightness = 1
+        }
+        rce.setVertexBytes(&blitUniforms, length: MemoryLayout<Uniforms>.stride, index: BufferIndex.uniforms.rawValue)
         // The final-blit fragments read `uniforms` (brightness/gamma/hdrBoost via
         // applyGrade) — bind it to the FRAGMENT stage too, or they sample an unbound
         // buffer (garbage / black screen). Defaults (1/1/2.5) are behavior-neutral.
-        rce.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: BufferIndex.uniforms.rawValue)
-        // HDR (rgba16Float) drawable needs sRGB→linear. `hdrBoost` true = boosted
-        // (EDR paper-white) for raw game output; false = linear-only (no boost) for
-        // shader-chain output, which is already display-referred and would blow out
-        // if boosted — but still needs the sRGB→linear or it washes out.
-        if useHDR, let hdr = (hdrBoost ? hdrPipelineState : hdrLinearPipelineState) {
-            rce.setRenderPipelineState(hdr)
-        } else {
-            rce.setRenderPipelineState(pipelineState)
+        rce.setFragmentBytes(&blitUniforms, length: MemoryLayout<Uniforms>.stride, index: BufferIndex.uniforms.rawValue)
+        let hdrPipeline: MTLRenderPipelineState?
+        switch hdrOutput {
+        case .boosted: hdrPipeline = outputPipelines.hdrBoosted
+        case .linear: hdrPipeline = outputPipelines.hdrLinear
+        case nil: hdrPipeline = nil
         }
+        rce.setRenderPipelineState(hdrPipeline ?? outputPipelines.standard)
         let filter: ShaderPassFilter = linear ? .linear : .nearest
         rce.setFragmentSamplerState(samplers[filter][.edge], index: SamplerIndex.draw.rawValue)
-        rce.setViewport(outputFrame.viewport)
+        rce.setViewport(viewport ?? outputFrame.viewport)
         rce.setFragmentTexture(texture, index: TextureIndex.color.rawValue)
         rce.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
     }
 
+    /// Encodes a frame. With requireCompleteFrame, a failed shader pass prevents the fallback blit.
+    /// The background fills the drawable with nearest sampling and shares the picture's orientation.
+    /// The foreground replaces pixels inside its aperture, preserving the emulator's opaque video contract.
+    @discardableResult
     public func render(
         sourceTexture: MTLTexture,
         commandBuffer: MTLCommandBuffer,
         renderPassDescriptor rpd: MTLRenderPassDescriptor,
-        flipVertically: Bool = false
-    ) {
-        renderOffscreenPasses(sourceTexture: sourceTexture, commandBuffer: commandBuffer)
+        flipVertically: Bool = false,
+        requireCompleteFrame: Bool = false,
+        background: MTLTexture? = nil
+    ) -> Bool {
+        guard rpd.colorAttachments[0].texture?.pixelFormat == outputColorPixelFormat else { return false }
+        let complete = renderOffscreenPasses(sourceTexture: sourceTexture, commandBuffer: commandBuffer)
+        if requireCompleteFrame && !complete { return false }
         if let rce = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) {
+            if let background, let target = rpd.colorAttachments[0].texture {
+                if flipVertically {
+                    rce.setVertexBytes(&vertexFlipped, length: vertexSizeBytes, index: BufferIndex.positions.rawValue)
+                } else {
+                    rce.setVertexBytes(&vertex, length: vertexSizeBytes, index: BufferIndex.positions.rawValue)
+                }
+                let unormArtwork = background.pixelFormat == .bgra8Unorm || background.pixelFormat == .rgba8Unorm
+                let transfer = target.pixelFormat == .rgba16Float && unormArtwork ? artworkHDROutput : nil
+                renderTexture(background, renderCommandEncoder: rce, hdrOutput: transfer,
+                              artworkTransfer: SDRArtworkTransfer(source: background.pixelFormat, target: target.pixelFormat),
+                              applyVideoGrade: false,
+                              viewport: MTLViewport(originX: 0, originY: 0, width: Double(target.width),
+                                                    height: Double(target.height), znear: 0, zfar: 1))
+            }
             if !didLogOnce {
                 // Log a compact summary only once per load
-                if UserDefaults.standard.object(forKey: "shader_debug_log_once") as? Bool ?? true {
+                if diagnostics.logOnce {
                     var missingTotals = [Int](repeating: 0, count: passCount)
                     var missingDetail: [String] = []
                     for i in 0 ..< passCount {
@@ -796,11 +944,11 @@ public final class FilterChain {
                         }
                     }
                     os_log(
-                        "[Shaders] First render: drawable=%dx%d src=%dx%d fmt out=%d src=%d missing=%{public}@ details=%{public}@",
+                        "[Shaders] First render: drawable=%.0fx%.0f src=%dx%d fmt out=%d src=%d missing=%{public}@ details=%{public}@",
                         log: .default,
                         type: .info,
-                        Int(outputFrame.outputSize.x),
-                        Int(outputFrame.outputSize.y),
+                        Double(outputFrame.outputSize.x),
+                        Double(outputFrame.outputSize.y),
                         sourceTexture.width,
                         sourceTexture.height,
                         outputColorPixelFormat.rawValue,
@@ -811,16 +959,28 @@ public final class FilterChain {
                 }
                 didLogOnce = true
             }
-            renderFinalPass(withCommandEncoder: rce, flipVertically: flipVertically)
+            let didEncode = renderFinalPass(withCommandEncoder: rce, flipVertically: flipVertically)
             rce.endEncoding()
+            if !didEncode { invalidateShaderFrame() }
+            return didEncode
         }
+        return false
     }
 
-    public func renderOffscreenPasses(sourceTexture: MTLTexture, commandBuffer: MTLCommandBuffer) {
+    /// Prepares and encodes the offscreen passes. Rendering the final pass after failure blits the source.
+    @discardableResult
+    public func renderOffscreenPasses(sourceTexture: MTLTexture, commandBuffer: MTLCommandBuffer) -> Bool {
+        guard hasShader, passCount > 0 else {
+            fallbackTexture = sourceTexture
+            shaderFrameReady = false
+            guard hasValidViewport else { return false }
+            frameCount &+= 1
+            return true
+        }
         prepareNextFrame(sourceTexture: sourceTexture, commandBuffer: commandBuffer)
-        updateBuffersForPasses()
-
-        guard hasShader, passCount > 0 else { return }
+        guard shaderFrameReady else { return false }
+        let lastPassIsDirect = pass[lastPassIndex].renderTarget.view == nil
+        updateBuffersForPasses(lastPassIsDirect: lastPassIsDirect)
 
         // swap feedback render targets
         for i in 0 ..< passCount where pass[i].hasFeedback {
@@ -830,17 +990,24 @@ public final class FilterChain {
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].loadAction = .dontCare
         rpd.colorAttachments[0].storeAction = .store
-        let lassPassIsDirect = pass[lastPassIndex].renderTarget.view == nil
-        let count = lassPassIsDirect ? passCount - 1 : passCount
-
+        let count = lastPassIsDirect ? passCount - 1 : passCount
         for i in 0 ..< count {
             rpd.colorAttachments[0].texture = pass[i].renderTarget.view
-            guard let rce = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { continue }
+            guard rpd.colorAttachments[0].texture != nil,
+                  let rce = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else {
+                invalidateShaderFrame()
+                return false
+            }
             rce.setVertexBytes(&vertex, length: vertexSizeBytes, index: BufferIndex.positions.rawValue)
             rce.setViewport(pass[i].viewport)
-            renderPassIndex(i, renderCommandEncoder: rce)
+            let didEncode = renderPassIndex(i, renderCommandEncoder: rce)
             rce.endEncoding()
+            guard didEncode else {
+                invalidateShaderFrame()
+                return false
+            }
         }
+        return true
     }
 
     // MARK: - Debug helpers
@@ -855,17 +1022,21 @@ public final class FilterChain {
         renderPassDescriptor rpd: MTLRenderPassDescriptor
     ) -> Bool {
         guard index >= 0, index < passCount else { return false }
-        guard let view = pass[index].renderTarget.view else { return false }
+        guard shaderFrameReady, hasValidViewport, rpd.colorAttachments[0].texture?.pixelFormat == outputColorPixelFormat,
+              let view = pass[index].renderTarget.view else { return false }
         guard let rce = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return false }
+        rce.setVertexBytes(&vertex, length: vertexSizeBytes, index: BufferIndex.positions.rawValue)
         renderTexture(view, renderCommandEncoder: rce)
         rce.endEncoding()
         return true
     }
 
-    private func updateBuffersForPasses() {
+    private func updateBuffersForPasses(lastPassIsDirect: Bool) {
+        // The pass that writes to the drawable applies presentation rotation.
+        lastPassProjection = lastPassIsDirect ? uniforms.projectionMatrix : uniformsNoRotate.projectionMatrix
         for i in 0 ..< passCount {
-            pass[i].frameDirection = Int32(frameDirection)
-            pass[i].frameCount = UInt32(frameCount)
+            pass[i].frameDirection = Int32(clamping: frameDirection)
+            pass[i].frameCount = UInt32(truncatingIfNeeded: frameCount)
             if pass[i].frameCountMod != 0 {
                 pass[i].frameCount %= pass[i].frameCountMod
             }
@@ -907,7 +1078,7 @@ public final class FilterChain {
     private var _renderSamplers: [MTLSamplerState?] = .init(repeating: nil, count: Constants.maxShaderBindings)
     private var _renderbOffsets: [Int] = .init(repeating: 0, count: Constants.maxConstantBuffers)
 
-    private func renderPassIndex(_ i: Int, renderCommandEncoder rce: MTLRenderCommandEncoder) {
+    private func renderPassIndex(_ i: Int, renderCommandEncoder rce: MTLRenderCommandEncoder) -> Bool {
         defer {
             // clear references from temporary buffers
             for i in 0 ..< Constants.maxShaderBindings {
@@ -921,7 +1092,7 @@ public final class FilterChain {
         // visually wrong but not a crash) rather than force-unwrap in the loop.
         guard let bindings = pass[i].bindings, let state = pass[i].state else {
             logFilterFailureOnce("renderPassIndex: pass \(i) missing bindings/state (shader compile failed); skipping")
-            return
+            return false
         }
 
         for bind in bindings.textures {
@@ -931,7 +1102,7 @@ public final class FilterChain {
         }
 
         // Debug: force previous pass output at binding 0 (for passes > 0)
-        if i > 0, UserDefaults.standard.bool(forKey: "shader_debug_force_prev_output_binding0") {
+        if i > 0, diagnostics.forcePreviousOutputAtBindingZero {
             if let prev = pass[i - 1].renderTarget.view {
                 _renderTextures[0] = prev
                 if _renderSamplers[0] == nil {
@@ -941,7 +1112,7 @@ public final class FilterChain {
         }
 
         // Debug: targeted mapping of 'source' semantics to expected binding
-        if UserDefaults.standard.bool(forKey: "shader_debug_map_source_semantics") {
+        if diagnostics.mapSourceSemantics {
             let expected = (i < expectedTextureBindingsPerPass.count) ? expectedTextureBindingsPerPass[i] : []
             var targetBindings: [Int] = []
             for (b, n) in expected {
@@ -974,8 +1145,8 @@ public final class FilterChain {
         }
 
         // Compatibility fallback: ensure binding 0 carries a valid source
-        let compatPass0 = (UserDefaults.standard.object(forKey: "shader_compat_pass0_source_b0") as? Bool) ?? true
-        let compatPrev = (UserDefaults.standard.object(forKey: "shader_compat_prev_output_b0") as? Bool) ?? true
+        let compatPass0 = diagnostics.useSourceAtUnboundFirstPassBindingZero
+        let compatPrev = diagnostics.usePreviousOutputAtUnboundBindingZero
         if _renderTextures[0] == nil {
             if i == 0, compatPass0 {
                 if let src = historyTextures[0].view {
@@ -994,26 +1165,20 @@ public final class FilterChain {
             }
         }
 
-        // Substitute missing textures with a known pattern for stability
-        var missing = 0
-        for idx in 0 ..< Constants.maxShaderBindings {
-            if _renderTextures[idx] == nil {
-                _renderTextures[idx] = checkers
-                missing += 1
-            }
+        // Only declared samplers require a placeholder if the device cannot allocate one.
+        for idx in 0 ..< Constants.maxShaderBindings where _renderTextures[idx] == nil {
+            _renderTextures[idx] = checkers
         }
-//        if missing > 0 {
-//            os_log("pass %d: substituted %d missing textures with checker", log: .default, type: .debug, i, missing)
-//        }
+        guard bindings.textures.allSatisfy({ _renderTextures[$0.binding] != nil }) else { return false }
 
         // Debug: force binding 0 to checkerboard for pass 0 to validate sampling
-        if i == 0, UserDefaults.standard.bool(forKey: "shader_debug_binding0_checker") {
+        if i == 0, diagnostics.forceFirstBindingChecker, let checkers {
             _renderTextures[0] = checkers
             os_log("pass %d: forced binding 0 to checkerboard", log: .default, type: .debug, i)
         }
 
         // Debug: force all textures to checker and patch size uniforms
-        if UserDefaults.standard.bool(forKey: "shader_debug_force_all_checker") {
+        if diagnostics.forceAllCheckers, let checkers {
             for idx in 0 ..< Constants.maxShaderBindings {
                 _renderTextures[idx] = checkers
             }
@@ -1043,9 +1208,13 @@ public final class FilterChain {
         rce.setFragmentTextures(_renderTextures, range: 0 ..< Constants.maxShaderBindings)
         rce.setFragmentSamplerStates(_renderSamplers, range: 0 ..< Constants.maxShaderBindings)
         rce.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        return true
     }
 
-    public func renderFinalPass(withCommandEncoder rce: MTLRenderCommandEncoder, flipVertically: Bool) {
+    /// Encodes the last shader pass or blits the frame prepared by renderOffscreenPasses.
+    @discardableResult
+    public func renderFinalPass(withCommandEncoder rce: MTLRenderCommandEncoder, flipVertically: Bool) -> Bool {
+        guard hasValidViewport else { return false }
         rce.setViewport(outputFrame.viewport)
         if flipVertically {
             rce.setVertexBytes(&vertexFlipped, length: vertexSizeBytes, index: BufferIndex.positions.rawValue)
@@ -1053,41 +1222,38 @@ public final class FilterChain {
             rce.setVertexBytes(&vertex, length: vertexSizeBytes, index: BufferIndex.positions.rawValue)
         }
 
-        // When the output drawable is RGBA16Float (HDR/EDR), the final blit
-        // must convert the sRGB-gamma-encoded shader/source output to linear,
-        // otherwise sRGB values land in a linear buffer and blow out.
         let needHDR = outputColorPixelFormat == .rgba16Float
-
-        if !hasShader || passCount == 0 {
-            guard let texture = historyTextures[0].view else { return }
-            // No shader active — use HDR pipeline for sRGB→linear conversion
-            // when outputting to RGBA16Float drawable
-            return renderTexture(texture, renderCommandEncoder: rce, useHDR: needHDR, linear: finalBlitLinear)
-        }
-
-        // Shader active on an HDR (rgba16Float) drawable: apply sRGB→linear but NOT
-        // the EDR paper-white boost (hdrBoost: false). Earlier this skipped the HDR
-        // pass entirely to fix blown-out CRT/bezel shaders — but that left the
-        // shader's sRGB output un-linearized in the float drawable, which washes it
-        // out (the regression). The shader already did its own gamma/tone work, so
-        // we must NOT re-boost (that was the blow-out), but we DO still need the
-        // sRGB→linear so colors land correctly on the EDR drawable. On SDR drawables
-        // needHDR is false → straight 1:1 blit (unchanged; matches icube/RasterLab).
-        if let view = pass[lastPassIndex].renderTarget.view {
-            return renderTexture(
-                view,
-                renderCommandEncoder: rce,
-                useHDR: needHDR,
-                hdrBoost: false,
-                linear: finalBlitLinear
-            )
+        if !shaderFrameReady || !hasShader || passCount == 0 {
+            guard let texture = fallbackTexture else { return false }
+            renderTexture(texture, renderCommandEncoder: rce, hdrOutput: needHDR ? sourceHDROutput : nil,
+                          linear: finalBlitLinear, crop: sourceRect)
+        } else if let view = pass[lastPassIndex].renderTarget.view {
+            renderTexture(view, renderCommandEncoder: rce, hdrOutput: needHDR ? shaderHDROutput : nil, linear: finalBlitLinear)
         } else {
-            // last pass renders directly to the final render target. This path
-            // only fires when the last-pass format matches the drawable format
-            // (guarded in resizeRenderTargets), i.e. never for RGBA16Float, so
-            // no HDR conversion hook is needed here.
             return renderPassIndex(lastPassIndex, renderCommandEncoder: rce)
         }
+        return true
+    }
+
+    private var hasValidViewport: Bool {
+        let viewport = outputFrame.viewport
+        return viewport.originX.isFinite && viewport.originY.isFinite &&
+            Self.textureDimensions(CGSize(width: viewport.width, height: viewport.height), limit: maxTextureDimension2D) != nil
+    }
+
+    // Metal's published 2D texture limits for the device's supported GPU family.
+    // https://developer.apple.com/metal/capabilities/
+    private static func textureLimit(for device: MTLDevice) -> Int {
+        if #available(iOS 26, tvOS 26, macOS 26, visionOS 26, *),
+           device.supportsFamily(.apple10) { return 32768 }
+        return device.supportsFamily(.apple3) || device.supportsFamily(.mac2) ? 16384 : 8192
+    }
+
+    static func textureDimensions(_ size: CGSize, limit: Int) -> (width: Int, height: Int)? {
+        guard size.width.isFinite, size.height.isFinite,
+              size.width >= 1, size.height >= 1,
+              size.width <= CGFloat(limit), size.height <= CGFloat(limit) else { return nil }
+        return (Int(size.width), Int(size.height))
     }
 
     // MARK: - Render target memory budget
@@ -1183,7 +1349,7 @@ public final class FilterChain {
                 : (i == lastPassIndex ? viewportSize : sourceSize)
             guard size.width.isFinite, size.height.isFinite, size.width >= 1, size.height >= 1 else { return nil }
             let isLast = i == lastPassIndex
-            let drawsToOutput = isLast && size == viewportSize && p.format == outputColorPixelFormat
+            let drawsToOutput = isLast && isDirectOutput(pass: p, size: size, viewportSize: viewportSize)
             requests.append(RenderTargetRequest(
                 size: size,
                 bytesPerPixel: p.format.bytesPerPixel,
@@ -1195,48 +1361,42 @@ public final class FilterChain {
         return requests
     }
 
-    /// History keeps `historyCount + 1` BGRA copies of the source.
+    private func isDirectOutput(pass: Pass, size: CGSize, viewportSize: CGSize) -> Bool {
+        size == viewportSize && pass.format == outputColorPixelFormat && !pass.hasFeedback && !requiresFinalBlit
+    }
+
+    /// History retains one surface per frame at the source format.
     private var historyBytes: Double {
-        historyCount > 0 ? Double(historyCount + 1) * Double(sourceRect.width) * Double(sourceRect.height) * 4 : 0
+        guard historyCount > 0 else { return 0 }
+        return Double(historyCount + 1) * Double(sourceRect.width) * Double(sourceRect.height) * Double(historyPixelFormat.bytesPerPixel)
     }
 
     private func logBudgetShrink(from requested: CGSize, to size: CGSize) {
         guard !didLogBudgetShrink else { return }
         didLogBudgetShrink = true
         os_log(
-            "[Shaders] render targets shrunk to fit %d MB (a pass asked for %d x %d, gets %d x %d)",
+            "[Shaders] render targets shrunk to fit %d MB (a pass asked for %.0f x %.0f, gets %.0f x %.0f)",
             log: .default, type: .info, renderTargetBudget / 1_048_576,
-            Int(requested.width), Int(requested.height), Int(size.width), Int(size.height)
+            Double(requested.width), Double(requested.height), Double(size.width), Double(size.height)
         )
     }
 
-    private func resizeRenderTargets() {
-        guard renderTargetsNeedResize else { return }
-
-        // current source size
-        var sourceSize = sourceRect.size
+    private func resizeRenderTargets() -> Bool {
+        guard renderTargetsNeedResize else { return true }
 
         let viewportSize = CGSize(width: outputFrame.viewport.width, height: outputFrame.viewport.height)
-
-        // Sizes that keep the whole chain inside the memory budget. `nil` (a pass with no usable
-        // size, or a chain whose fixed targets alone are over) leaves every pass as the preset
-        // asks, which is what this function always did.
-        let fitted: [CGSize]? = renderTargetRequests(viewportSize: viewportSize).flatMap { requests in
-            Self.fitRenderTargets(requests, fixedBytes: historyBytes, budget: Double(renderTargetBudget))
+        // Preflight the entire chain before modifying targets or asking Metal to allocate.
+        guard let requests = renderTargetRequests(viewportSize: viewportSize),
+              let sizes = Self.fitRenderTargets(requests, fixedBytes: historyBytes, budget: Double(renderTargetBudget))
+        else { return false }
+        for (request, size) in zip(requests, sizes) {
+            guard Self.textureDimensions(size, limit: maxTextureDimension2D) != nil else { return false }
+            if size != request.size { logBudgetShrink(from: request.size, to: size) }
         }
 
         for i in 0 ..< passCount {
             let pass = pass[i]
-
-            let requestedSize: CGSize = if !pass.isScaled {
-                i == lastPassIndex ? viewportSize : sourceSize
-            } else {
-                pass.getOutputSize(viewport: viewportSize, source: sourceSize)
-            }
-            let passSize = fitted?[i] ?? requestedSize
-            if passSize != requestedSize { logBudgetShrink(from: requestedSize, to: passSize) }
-
-            sourceSize = requestedSize // capture source size for next pass
+            let passSize = sizes[i]
 
             // Ensure per-pass viewport matches the render target size
             self.pass[i].viewport = MTLViewport(
@@ -1248,15 +1408,16 @@ public final class FilterChain {
                 zfar: 1
             )
 
-            // os_log("pass %d, render target size %0.0f x %0.0f", log: .default, type: .debug, i, passSize.width,
-            // passSize.height)
+            // os_log("pass %d, render target size %0.0f x %0.0f", log: .default, type: .debug, i, passSize.width, passSize.height)
 
             let fmt = self.pass[i].format
             if let tex = self.pass[i].renderTarget.view,
                tex.width == Int(passSize.width),
                tex.height == Int(passSize.height),
-               tex.width != 0, tex.height != 0
-            {
+               !(i == lastPassIndex && isDirectOutput(pass: pass, size: passSize, viewportSize: viewportSize)),
+               !self.pass[i].hasFeedback ||
+               (self.pass[i].feedbackTarget.view?.width == tex.width &&
+                   self.pass[i].feedbackTarget.view?.height == tex.height) {
                 os_log(
                     "pass %d: 🏎️🔥 skip resize, tex (w: %d, h: %d) == pass (w: %d, h: %d)",
                     log: .default,
@@ -1277,9 +1438,8 @@ public final class FilterChain {
 
             let width = Int(passSize.width)
             let height = Int(passSize.height)
-            // If last pass fully matches the output viewport and the output
-            // pixel format, render directly to the final target.
-            if i == lastPassIndex, passSize == viewportSize, fmt == outputColorPixelFormat {
+            // If last pass fully matches the output viewport and the output pixel format, render directly to final target
+            if i == lastPassIndex, isDirectOutput(pass: pass, size: passSize, viewportSize: viewportSize) {
                 self.pass[i].renderTarget.size = .init(width: width, height: height)
                 self.pass[i].renderTarget.view = nil
             } else {
@@ -1293,25 +1453,22 @@ public final class FilterChain {
                 td.usage = [.shaderRead, .renderTarget]
                 td.resourceOptions = .storageModePrivate
                 td.allowGPUOptimizedContents = true
-                initTexture(&self.pass[i].renderTarget, withDescriptor: td)
+                guard initTexture(&self.pass[i].renderTarget, withDescriptor: td) else { return false }
                 // textures should be cleared before first use
-                if let view = self.pass[i].renderTarget.view {
-                    _clearTextures.append(view)
-                }
+                if let view = self.pass[i].renderTarget.view { _clearTextures.append(view) }
 
                 let label = String(format: "Pass %02d Output", i)
                 self.pass[i].renderTarget.view?.label = label
                 if self.pass[i].hasFeedback {
-                    initTexture(&self.pass[i].feedbackTarget, withDescriptor: td)
+                    guard initTexture(&self.pass[i].feedbackTarget, withDescriptor: td) else { return false }
                     self.pass[i].feedbackTarget.view?.label = label
-                    if let fb = self.pass[i].feedbackTarget.view {
-                        _clearTextures.append(fb)
-                    }
+                    if let fb = self.pass[i].feedbackTarget.view { _clearTextures.append(fb) }
                 }
             }
         }
 
         renderTargetsNeedResize = false
+        return true
     }
 
     private func freeShaderResources() {
@@ -1324,16 +1481,24 @@ public final class FilterChain {
         parametersCount = 0
 
         historyCount = 0
+        historyPixelFormat = .invalid
+        _clearTextures.removeAll(keepingCapacity: true)
+        expectedTextureBindingsPerPass.removeAll(keepingCapacity: true)
         passCount = 0
         lastPassIndex = 0
         hasShader = false
+        shaderFrameReady = false
+        fallbackTexture = nil
     }
 
-    public func setCompiledShader(_ container: CompiledShaderContainer) throws {
+    /// Loads a preset. Strict LUT loading fails the preset if any artwork or lookup texture is unavailable.
+    /// Injected LUTs must come from this chain’s Metal device and support shader reads.
+    public func setCompiledShader(_ container: CompiledShaderContainer, requireLUTs: Bool = false, textures: [String: MTLTexture] = [:]) throws {
         let signpostID = OSSignpostID(log: Self.signpostLog)
         os_signpost(.begin, log: Self.signpostLog, name: "ShaderCompile", signpostID: signpostID)
         defer { os_signpost(.end, log: Self.signpostLog, name: "ShaderCompile", signpostID: signpostID) }
         freeShaderResources()
+        defer { if !hasShader { freeShaderResources() } }
 
         _ = CACurrentMediaTime()
 
@@ -1386,12 +1551,12 @@ public final class FilterChain {
         var requiredHistory = 0
         for pass in ss.passes {
             for t in pass.textures where t.semantic == .originalHistory {
-                let needed = Int(t.index) + 1
-                if needed > requiredHistory {
-                    requiredHistory = needed
-                }
+                guard (0 ..< Constants.maxFrameHistory).contains(t.index) else { throw InitError.invalidShader }
+                requiredHistory = max(requiredHistory, t.index + 1)
             }
         }
+
+        guard (0 ... Constants.maxFrameHistory).contains(ss.historyCount) else { throw InitError.invalidShader }
 
         // Prepare expected texture bindings map for diagnostics
         expectedTextureBindingsPerPass = Array(repeating: [], count: passCount)
@@ -1471,7 +1636,7 @@ public final class FilterChain {
             }
 
             if passNumber == lastPassIndex {
-                withUnsafePointer(to: &uniforms.projectionMatrix) {
+                withUnsafePointer(to: &lastPassProjection) {
                     sem.addUniformData(UnsafeRawPointer($0), semantic: .mvp)
                 }
             } else {
@@ -1514,25 +1679,18 @@ public final class FilterChain {
                 pass: pass
             )
             self.pass[passNumber].bindings = bindings
-            self.pass[passNumber].format = .init(pass.format)
-            // Debug: force all pass formats to BGRA8Unorm
-            if UserDefaults.standard.bool(forKey: "shader_debug_force_bgra8") {
+            // The Metal pass pipeline and its target share this format for the lifetime of the preset.
+            // Loading in HDR preserves values above 1.0. A live drawable change uses the final blit
+            // when the new attachment and the compiled pass format differ.
+            if diagnostics.forceBGRA8 {
                 self.pass[passNumber].format = .bgra8Unorm
-            }
-            // HDR: shader-chain intermediates default to bgra8Unorm, which clamps
-            // values >1.0 and discards the EDR signal before the final blit — the
-            // reason HDR looked dead with post-processing shaders on. When the output
-            // drawable is rgba16Float (HDR), promote every pass target to rgba16Float
-            // so the >1.0 signal survives the chain. The pass pipeline below uses this
-            // same `format` for its color attachment, so pipeline and render-target
-            // stay in sync. Toggling a shader on with HDR already enabled re-runs this
-            // (so that path promotes live); a live HDR on/off toggle rebuilds the
-            // final-blit pipelines immediately (the EDR boost applies live) and the
-            // intermediate promotion re-applies on the next shader (re)load.
-            else if outputColorPixelFormat == .rgba16Float {
+            } else if outputColorPixelFormat == .rgba16Float {
                 self.pass[passNumber].format = .rgba16Float
+            } else {
+                self.pass[passNumber].format = .init(pass.format)
             }
-            self.pass[passNumber].frameCountMod = UInt32(pass.frameCountMod)
+            guard let frameCountMod = UInt32(exactly: pass.frameCountMod) else { throw InitError.invalidShader }
+            self.pass[passNumber].frameCountMod = frameCountMod
 
             // update scaling
             self.pass[passNumber].scaleX = .init(pass.scaleX)
@@ -1616,7 +1774,8 @@ public final class FilterChain {
                 #else
                     let opts: MTLResourceOptions = .storageModeShared
                 #endif
-                let buf = device.makeBuffer(length: size, options: opts)
+                guard size <= device.maxBufferLength,
+                      let buf = device.makeBuffer(length: size, options: opts) else { throw InitError.allocationFailed }
                 self.pass[passNumber].buffers[j] = buf
 
                 if let binding = sem.bindingVert {
@@ -1646,17 +1805,13 @@ public final class FilterChain {
 //        let end = CACurrentMediaTime() - start
 //        os_log("Shader load completed in %{xcode:interval}f seconds", log: .default, type: .debug, end)
 
-        loadLuts(container)
+        try loadLuts(container, strict: requireLUTs, textures: textures)
         hasShader = true
         renderTargetsNeedResize = true
         historyNeedsInit = true
 
-        if historyCount > 0, historyTextures.count < (historyCount + 1) {
-            historyTextures = .init(repeating: .init(), count: Constants.maxFrameHistory + 1)
-        }
-
         if !didLogOnce {
-            if UserDefaults.standard.object(forKey: "shader_debug_log_once") as? Bool ?? true {
+            if diagnostics.logOnce {
                 let lutsCount = container.shader.luts.count
                 os_log(
                     "[Shaders] Loaded: passes=%d history=%d luts=%d",
@@ -1670,7 +1825,7 @@ public final class FilterChain {
         }
     }
 
-    private func loadLuts(_ cc: CompiledShaderContainer) {
+    private func loadLuts(_ cc: CompiledShaderContainer, strict: Bool, textures: [String: MTLTexture]) throws {
         let opts: [MTKTextureLoader.Option: Any] = [
             .generateMipmaps: false,
             .allocateMipmaps: false,
@@ -1678,19 +1833,24 @@ public final class FilterChain {
             .textureStorageMode: MTLStorageMode.private.rawValue,
         ]
 
-        let images = cc.shader.luts
-
-        var i = 0
-        for lut in images {
-            let t: MTLTexture
+        for (index, lut) in cc.shader.luts.enumerated() {
+            if let texture = textures[lut.name] {
+                let usage = texture.usage
+                guard texture.device === device, usage == .unknown || usage.contains(.shaderRead) else {
+                    throw InitError.invalidLUT(lut.name)
+                }
+                initTexture(&luts[index], withTexture: texture)
+                continue
+            }
             do {
                 let data = try cc.getLUTByName(lut.name)
-                if let cgImg = CGContext.makeForTexture(data: data)?.makeImage() {
-                    t = try loader.newTexture(cgImage: cgImg, options: opts)
-                } else {
-                    t = checkers
+                guard let cgImg = CGContext.makeForTexture(data: data)?.makeImage() else {
+                    throw InitError.invalidLUT(lut.name)
                 }
+                let texture = try loader.newTexture(cgImage: cgImg, options: opts)
+                initTexture(&luts[index], withTexture: texture)
             } catch {
+                if strict { throw error }
                 os_log(
                     "Unable to load LUT texture, using default. Path '%{public}@: %{public}@",
                     log: .default,
@@ -1698,10 +1858,9 @@ public final class FilterChain {
                     lut.url.absoluteString,
                     error.localizedDescription
                 )
-                t = checkers
+                guard let checkers else { throw InitError.allocationFailed }
+                initTexture(&luts[index], withTexture: checkers)
             }
-            initTexture(&luts[i], withTexture: t)
-            i += 1
         }
     }
 
@@ -1727,6 +1886,11 @@ public final class FilterChain {
             guard bufferIndex < pass.buffers.count else { return }
             let desc = pass.buffers[bufferIndex]
             guard desc.size > 0 else { return }
+            guard desc.size <= device.maxBufferLength - 15,
+                  (desc.bindingVert.map { (0 ..< Constants.maxConstantBuffers).contains($0) } ?? true),
+                  (desc.bindingFrag.map { (0 ..< Constants.maxConstantBuffers).contains($0) } ?? true) else {
+                throw InitError.invalidShader
+            }
 
             let bind = passBindings.buffers[bufferIndex]
             bind.bindingVert = desc.bindingVert
@@ -1734,9 +1898,13 @@ public final class FilterChain {
             bind.size = (desc.size + 0xF) & ~0xF // round up to nearest 16 bytes
 
             for u in desc.uniforms {
+                guard u.offset >= 0, u.size > 0, u.offset <= desc.size, u.size <= desc.size - u.offset else {
+                    throw InitError.invalidShader
+                }
                 switch u.semantic {
                 case .floatParameter:
-                    guard let index = u.index, let param = passSemantics.parameter(at: index) else {
+                    guard u.size <= MemoryLayout<Float>.size, let index = u.index,
+                          let param = passSemantics.parameter(at: index) else {
                         logFilterFailureOnce(
                             "updateBindings: pass \(passNumber) references missing float parameter (index=\(String(describing: u.index)), name=\(u.name)); skipping shader"
                         )
@@ -1750,7 +1918,12 @@ public final class FilterChain {
                     )
 
                 case .mvp, .outputSize, .finalViewportSize, .frameCount, .frameDirection:
-                    guard let sem = passSemantics.uniforms[u.semantic] else {
+                    let maximumSize: Int = switch u.semantic {
+                    case .mvp: MemoryLayout<simd_float4x4>.size
+                    case .frameCount, .frameDirection: MemoryLayout<UInt32>.size
+                    default: MemoryLayout<TextureSize>.size
+                    }
+                    guard u.size <= maximumSize, let sem = passSemantics.uniforms[u.semantic] else {
                         logFilterFailureOnce(
                             "updateBindings: pass \(passNumber) missing uniform semantic \(u.semantic) (name=\(u.name)); skipping shader"
                         )
@@ -1767,7 +1940,9 @@ public final class FilterChain {
                     // Unindexed semantics (SourceSize, OriginalSize) carry no index:
                     // hand-written presets omit it, so treat nil as slot 0.
                     let index = u.index ?? 0
-                    guard let tex = passSemantics.textureUniforms[u.semantic] else {
+                    guard u.size <= MemoryLayout<TextureSize>.size,
+                          let tex = passSemantics.textureUniforms[u.semantic],
+                          tex.stride == 0 || (0 ..< textureSlotCount(for: u.semantic)).contains(index) else {
                         logFilterFailureOnce(
                             "updateBindings: pass \(passNumber) missing texture-size semantic \(u.semantic) (index=\(String(describing: u.index)), name=\(u.name)); skipping shader"
                         )
@@ -1789,7 +1964,9 @@ public final class FilterChain {
         try addUniforms(bufferIndex: 1)
 
         for t in pass.textures {
-            guard let tex = passSemantics.textures[t.semantic] else {
+            guard (0 ..< Constants.maxShaderBindings).contains(t.binding),
+                  let tex = passSemantics.textures[t.semantic],
+                  tex.stride == 0 || (0 ..< textureSlotCount(for: t.semantic)).contains(t.index) else {
                 logFilterFailureOnce(
                     "updateBindings: pass \(passNumber) references unregistered texture semantic \(t.semantic) (binding=\(t.binding), name=\(t.name)); skipping shader"
                 )
@@ -1802,6 +1979,25 @@ public final class FilterChain {
             )
             bind.wrap = .init(t.wrap)
             bind.filter = .init(t.filter)
+        }
+    }
+
+    private func textureSlotCount(for semantic: Compiled.ShaderTextureSemantic) -> Int {
+        switch semantic {
+        case .original, .source: 1
+        case .originalHistory: Constants.maxFrameHistory + 1
+        case .passOutput, .passFeedback: passCount
+        case .user: Constants.maxTextures
+        }
+    }
+
+    private func textureSlotCount(for semantic: Compiled.ShaderBufferSemantic) -> Int {
+        switch semantic {
+        case .originalHistorySize: textureSlotCount(for: Compiled.ShaderTextureSemantic.originalHistory)
+        case .passOutputSize: textureSlotCount(for: Compiled.ShaderTextureSemantic.passOutput)
+        case .passFeedbackSize: textureSlotCount(for: Compiled.ShaderTextureSemantic.passFeedback)
+        case .userSize: textureSlotCount(for: Compiled.ShaderTextureSemantic.user)
+        default: 1
         }
     }
 
@@ -1886,6 +2082,8 @@ extension FilterChain {
         var brightness: simd_float1
         var gamma: simd_float1
         var hdrBoost: simd_float1
+        var artworkTransfer: UInt32 = 0
+        var sampleRect = SIMD4<Float>(repeating: 0)
     }
 }
 
