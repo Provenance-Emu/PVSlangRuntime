@@ -24,13 +24,19 @@ public final class MetalPictureCompositor {
     public func render(_ source: MTLTexture, sourceRect: CGRect, destination: CGRect,
                        flipVertically: Bool = false, commandBuffer: MTLCommandBuffer,
                        renderPassDescriptor descriptor: MTLRenderPassDescriptor) -> Bool {
-        guard let target = descriptor.colorAttachments[0].texture, target.pixelFormat == pixelFormat,
+        guard let attachment = descriptor.colorAttachments[0], let target = attachment.texture,
+              target.pixelFormat == pixelFormat, target.sampleCount == 1,
+              (0..<target.mipmapLevelCount).contains(attachment.level),
+              target.usage.isEmpty || target.usage.contains(.renderTarget),
+              source.textureType == .type2D, !source.isFramebufferOnly,
+              source.usage.isEmpty || source.usage.contains(.shaderRead),
               source.device === pipeline.device, target.device === pipeline.device,
               commandBuffer.device === pipeline.device,
               !sourceRect.isEmpty, sourceRect == sourceRect.integral,
               CGRect(x: 0, y: 0, width: source.width, height: source.height).contains(sourceRect),
               !destination.isEmpty,
-              CGRect(x: 0, y: 0, width: target.width, height: target.height).contains(destination),
+              CGRect(x: 0, y: 0, width: max(1, target.width >> attachment.level),
+                     height: max(1, target.height >> attachment.level)).contains(destination),
               let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor)
         else { return false }
         var region = SIMD4(UInt32(sourceRect.minX), UInt32(sourceRect.minY),
