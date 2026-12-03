@@ -4,7 +4,7 @@ import Metal
 import Testing
 @testable import PVSlangRuntime
 
-@Suite("FilterChain presentation rotation")
+@Suite("FilterChain presentation rotation", .serialized)
 struct FilterChainRotationTests {
     enum Policy: String, CaseIterable {
         case automatic
