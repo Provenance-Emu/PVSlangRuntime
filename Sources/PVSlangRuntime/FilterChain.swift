@@ -281,6 +281,10 @@ public final class FilterChain {
 
         // Keep rendering with a known pixel if the loader fails but Metal can still allocate.
         logFilterFailureOnce("checkers fallback: CGImage/loader path failed; using 1x1 placeholder")
+        return Self.makeFallbackTexture(device: device)
+    }()
+
+    static func makeFallbackTexture(device: MTLDevice) -> MTLTexture? {
         let td = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm,
             width: 1,
@@ -288,12 +292,16 @@ public final class FilterChain {
             mipmapped: false
         )
         td.usage = [.shaderRead]
-        td.storageMode = .shared
+        #if os(macOS) || targetEnvironment(macCatalyst)
+            td.storageMode = device.hasUnifiedMemory ? .shared : .managed
+        #else
+            td.storageMode = .shared
+        #endif
         guard let texture = device.makeTexture(descriptor: td) else { return nil }
         var pixel: UInt32 = 0xFFFF_FFFF
         texture.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &pixel, bytesPerRow: 4)
         return texture
-    }()
+    }
 
     #if os(macOS)
         /// device behaviour
@@ -1017,6 +1025,7 @@ public final class FilterChain {
         guard shaderFrameReady, hasValidViewport, rpd.colorAttachments[0].texture?.pixelFormat == outputColorPixelFormat,
               let view = pass[index].renderTarget.view else { return false }
         guard let rce = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return false }
+        rce.setVertexBytes(&vertex, length: vertexSizeBytes, index: BufferIndex.positions.rawValue)
         renderTexture(view, renderCommandEncoder: rce)
         rce.endEncoding()
         return true
@@ -1483,6 +1492,7 @@ public final class FilterChain {
     }
 
     /// Loads a preset. Strict LUT loading fails the preset if any artwork or lookup texture is unavailable.
+    /// Injected LUTs must come from this chain’s Metal device and support shader reads.
     public func setCompiledShader(_ container: CompiledShaderContainer, requireLUTs: Bool = false, textures: [String: MTLTexture] = [:]) throws {
         let signpostID = OSSignpostID(log: Self.signpostLog)
         os_signpost(.begin, log: Self.signpostLog, name: "ShaderCompile", signpostID: signpostID)
@@ -1825,7 +1835,10 @@ public final class FilterChain {
 
         for (index, lut) in cc.shader.luts.enumerated() {
             if let texture = textures[lut.name] {
-                guard texture.device === device else { throw InitError.invalidLUT(lut.name) }
+                let usage = texture.usage
+                guard texture.device === device, usage == .unknown || usage.contains(.shaderRead) else {
+                    throw InitError.invalidLUT(lut.name)
+                }
                 initTexture(&luts[index], withTexture: texture)
                 continue
             }

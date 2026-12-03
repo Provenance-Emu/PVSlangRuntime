@@ -12,6 +12,22 @@ import Testing
 
 @Suite("FilterChain")
 struct FilterChainTests {
+
+    @Test("The fallback pixel can be written on the selected Metal device")
+    func fallbackPixel() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let texture = try #require(FilterChain.makeFallbackTexture(device: device))
+        #if os(macOS) || targetEnvironment(macCatalyst)
+            #expect(texture.storageMode == (device.hasUnifiedMemory ? .shared : .managed))
+        #else
+            #expect(texture.storageMode == .shared)
+        #endif
+        #expect(texture.usage.contains(.shaderRead))
+        var pixel: UInt32 = 0
+        texture.getBytes(&pixel, bytesPerRow: 4, from: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0)
+        #expect(pixel == 0xFFFF_FFFF)
+    }
+
     static let device = MTLCreateSystemDefaultDevice()
 
     static func fixture(_ name: String) -> URL {
