@@ -70,6 +70,7 @@ struct HDRPresentationTests {
         chain.drawableSize = CGSize(width: 4, height: 4)
         chain.setSourceRect(CGRect(x: 0, y: 0, width: 4, height: 4), aspect: chain.drawableSize)
         chain.outputRect = CGRect(x: 1, y: 1, width: 2, height: 2)
+        chain.setVideoGrade(brightness: 0.5, gamma: 1.5)
 
         func texture(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) throws -> MTLTexture {
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: 4, height: 4, mipmapped: false)

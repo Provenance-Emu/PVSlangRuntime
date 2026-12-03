@@ -827,13 +827,19 @@ public final class FilterChain {
         renderCommandEncoder rce: MTLRenderCommandEncoder,
         hdrOutput: HDROutput? = nil,
         linear: Bool = false,
+        applyVideoGrade: Bool = true,
         viewport: MTLViewport? = nil
     ) {
-        rce.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: BufferIndex.uniforms.rawValue)
+        var blitUniforms = uniforms
+        if !applyVideoGrade {
+            blitUniforms.gamma = 1
+            blitUniforms.brightness = 1
+        }
+        rce.setVertexBytes(&blitUniforms, length: MemoryLayout<Uniforms>.stride, index: BufferIndex.uniforms.rawValue)
         // The final-blit fragments read `uniforms` (brightness/gamma/hdrBoost via
         // applyGrade) — bind it to the FRAGMENT stage too, or they sample an unbound
         // buffer (garbage / black screen). Defaults (1/1/2.5) are behavior-neutral.
-        rce.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: BufferIndex.uniforms.rawValue)
+        rce.setFragmentBytes(&blitUniforms, length: MemoryLayout<Uniforms>.stride, index: BufferIndex.uniforms.rawValue)
         let hdrPipeline: MTLRenderPipelineState?
         switch hdrOutput {
         case .boosted: hdrPipeline = outputPipelines.hdrBoosted
@@ -849,6 +855,8 @@ public final class FilterChain {
     }
 
     /// Encodes a frame. With requireCompleteFrame, a failed shader pass prevents the fallback blit.
+    /// The background fills the drawable with nearest sampling and shares the picture's orientation.
+    /// The foreground replaces pixels inside its aperture, preserving the emulator's opaque video contract.
     @discardableResult
     public func render(
         sourceTexture: MTLTexture,
@@ -870,7 +878,7 @@ public final class FilterChain {
                 }
                 let unormArtwork = background.pixelFormat == .bgra8Unorm || background.pixelFormat == .rgba8Unorm
                 let transfer = target.pixelFormat == .rgba16Float && unormArtwork ? artworkHDROutput : nil
-                renderTexture(background, renderCommandEncoder: rce, hdrOutput: transfer,
+                renderTexture(background, renderCommandEncoder: rce, hdrOutput: transfer, applyVideoGrade: false,
                               viewport: MTLViewport(originX: 0, originY: 0, width: Double(target.width),
                                                     height: Double(target.height), znear: 0, zfar: 1))
             }
