@@ -121,13 +121,7 @@ fragment float4 basic_fragment_proj_tex_hdr(ColorInOut in [[stage_in]],
     return float4(applyGrade(linear, uniforms), float(sdr.a));
 }
 
-// HDR blit for SHADER-CHAIN output on an rgba16Float (EDR) drawable: sRGB→linear
-// then the SINGLE end-of-chain EDR boost. The per-pass intermediates are now
-// allocated as rgba16Float when HDR is on (see FilterChain.resizeRenderTargets /
-// pass.format), so values >1.0 survive the chain and the boost is applied exactly
-// ONCE here — never per-pass. This is what was missing: previously the boost was
-// disabled entirely to avoid the per-pass double-boost blow-out, which left the
-// shader output un-boosted (HDR did nothing with shaders on).
+// HDR blit at reference white for shader output that should not receive paper-white gain.
 fragment float4 basic_fragment_proj_tex_hdr_linear(ColorInOut in [[stage_in]],
                                             constant Uniforms & uniforms [[ buffer(BufferIndexUniforms) ]],
                                             texture2d<half> tex          [[ texture(TextureIndexColor) ]],
@@ -135,6 +129,5 @@ fragment float4 basic_fragment_proj_tex_hdr_linear(ColorInOut in [[stage_in]],
 {
     half4 sdr = tex.sample(samp, in.texCoord.xy);
     float3 linear = pow(max(float3(sdr.rgb), 0.0), 2.2);
-    linear *= uniforms.hdrBoost;
     return float4(applyGrade(linear, uniforms), float(sdr.a));
 }
