@@ -8,7 +8,9 @@ struct PictureVertex {
 };
 
 vertex PictureVertex pv_picture_vertex(uint id [[vertex_id]], constant uint &flip [[buffer(0)]]) {
-    float2 uv = float2(id & 1, id >> 1);
+    // Preserve the original triangle strip diagonal and winding. At fractional
+    // scales they determine which side of a nearest-texel boundary is sampled.
+    float2 uv = flip ? float2(id >> 1, 1 - (id & 1)) : float2(id & 1, 1 - (id >> 1));
     return {float4(uv.x * 2 - 1, 1 - uv.y * 2, 0, 1), float2(uv.x, flip ? 1 - uv.y : uv.y)};
 }
 
